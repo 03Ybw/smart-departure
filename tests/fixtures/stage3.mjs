@@ -21,5 +21,5 @@ export const syntheticRoutes = {
 export const syntheticTripInput = { originText: '합성 출발 장소', destinationText: '합성 도착 장소', desiredArrivalDate: '2026-11-16', desiredArrivalTime: '14:00', bufferMinutes: 10 };
 export const enabledTestEnv = {
   TMAP_APP_KEY: 'synthetic-transit-secret', TMAP_POI_APP_KEY: 'synthetic-poi-secret',
-  ENABLE_LIVE_POI: 'true', ENABLE_LIVE_TRANSIT: 'true', STAGE3_POI_MAX_CALLS: '20', STAGE3_TRANSIT_MAX_CALLS: '20',
+  ENABLE_LIVE_POI: 'true', ENABLE_LIVE_TRANSIT: 'true',
 };

@@ -1,14 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
 import { buildPoiUrl, parsePoiResponse, searchPois } from '../src/api/tmap-pois.mjs';
 import { coordinatePair, createJourneyState, changeJourneyInput, choosePlace, createRequestGate } from '../src/app/place-selection.mjs';
 import { estimateDeparture } from '../src/app/departure-estimate.mjs';
-import { stage3Config, assertLiveAllowed, reserveStage3Attempt } from '../src/utils/stage3-budget.mjs';
-import { selectSupportedRoute } from '../src/api/select-route.mjs';
+import { stage3Config, assertLiveAllowed } from '../src/utils/stage3-config.mjs';
+import { selectSupportedRoutes } from '../src/api/select-route.mjs';
 import { syntheticPois, syntheticRoutes } from './fixtures/stage3.mjs';
 
 test('POI 공식 URL·필수 파라미터·UTF-8 검색어 인코딩', () => {
@@ -110,7 +106,7 @@ test('POI 인증·할당량·네트워크·시간초과·손상 응답 처리 �
 });
 
 test('정상 경로의 초 단위 총/도보시간, 환승, 버스·지하철·도보 정보', () => {
-  const route = selectSupportedRoute(syntheticRoutes);
+  const [route] = selectSupportedRoutes(syntheticRoutes);
   assert.equal(route.totalDurationSeconds, 727);
   assert.equal(route.totalWalkTime, 394);
   assert.equal(route.transferCount, 1);
@@ -118,24 +114,24 @@ test('정상 경로의 초 단위 총/도보시간, 환승, 버스·지하철·�
   assert.equal(route.legs[1].start, '합성 A역');
 });
 
-test('지원 밖 수단 제외 후 제공자 순서의 첫 유효 후보 선택, 최단 경로로 바꾸지 않음', () => {
+test('지원 밖 수단 제외 후 모든 유효 후보를 원본 순서로 추출', () => {
   const data = structuredClone(syntheticRoutes);
   const unsupported = structuredClone(data.metaData.plan.itineraries[0]);
   unsupported.legs[1].mode = 'TRAIN';
   const shorter = structuredClone(data.metaData.plan.itineraries[0]); shorter.totalTime = 500;
   data.metaData.plan.itineraries = [unsupported, data.metaData.plan.itineraries[0], shorter];
-  const route = selectSupportedRoute(data);
-  assert.equal(route.providerIndex, 1);
-  assert.equal(route.totalDurationSeconds, 727);
+  const routes = selectSupportedRoutes(data);
+  assert.deepEqual(routes.map(route => route.providerIndex), [1, 2]);
+  assert.deepEqual(routes.map(route => route.totalDurationSeconds), [727, 500]);
 });
 
 test('도보만 있는 경로, 지원 밖 경로, 누락된 시간·구간은 추천하지 않음', () => {
   for (const mutate of [route => { route.legs = route.legs.filter(leg => leg.mode === 'WALK'); }, route => { route.legs[1].mode = 'AIRPLANE'; }, route => { delete route.totalTime; }, route => { delete route.legs[0].sectionTime; }]) {
     const data = structuredClone(syntheticRoutes); mutate(data.metaData.plan.itineraries[0]);
-    assert.throws(() => selectSupportedRoute(data), error => error.code === 'NO_SUPPORTED_ROUTE');
+    assert.throws(() => selectSupportedRoutes(data), error => error.code === 'NO_SUPPORTED_ROUTE');
   }
-  assert.throws(() => selectSupportedRoute({ metaData: { plan: { itineraries: [] } } }), error => error.code === 'NO_ROUTES');
-  assert.throws(() => selectSupportedRoute({}), error => error.code === 'INVALID_RESPONSE');
+  assert.throws(() => selectSupportedRoutes({ metaData: { plan: { itineraries: [] } } }), error => error.code === 'NO_ROUTES');
+  assert.throws(() => selectSupportedRoutes({}), error => error.code === 'INVALID_RESPONSE');
 });
 
 test('일반 출발 추정은 목표 도착에서 총 소요시간만 차감', () => {
@@ -162,31 +158,28 @@ test('잘못된 총 이동시간과 절대시각은 추정하지 않음', () => 
   assert.throws(() => estimateDeparture('bad', 727));
 });
 
-test('기본 설정은 두 서비스 비활성화·예산 0, POI 별도 키와 기본 키 대체', () => {
+test('기본 설정은 두 서비스 비활성화, POI 별도 키와 기본 키 대체', () => {
   const config = stage3Config();
   assert.equal(config.poi.enabled, false); assert.equal(config.transit.enabled, false);
-  assert.equal(config.poi.maxCalls, 0); assert.equal(config.transit.maxCalls, 0);
+  for (const service of Object.values(config)) assert.deepEqual(Object.keys(service).sort(), ['apiKey', 'enabled']);
   assert.equal(stage3Config({ TMAP_APP_KEY: 'synthetic-a' }).poi.apiKey, 'synthetic-a');
   assert.equal(stage3Config({ TMAP_APP_KEY: 'synthetic-a', TMAP_POI_APP_KEY: 'synthetic-b' }).poi.apiKey, 'synthetic-b');
   assert.throws(() => assertLiveAllowed(config.poi, 'poi'), error => error.code === 'LIVE_DISABLED');
-  assert.throws(() => assertLiveAllowed({ enabled: true, maxCalls: 0, apiKey: 'synthetic' }, 'poi'), error => error.code === 'BUDGET_EXHAUSTED');
-  assert.throws(() => assertLiveAllowed({ enabled: true, maxCalls: 1 }, 'transit'), error => error.code === 'MISSING_KEY');
+  assert.doesNotThrow(() => assertLiveAllowed({ enabled: true, apiKey: 'synthetic' }, 'poi'));
+  assert.throws(() => assertLiveAllowed({ enabled: true }, 'transit'), error => error.code === 'MISSING_KEY');
 });
 
-test('서비스 예산은 누적 기록하며 한도 소진·손상 파일·중복 잠금은 차단', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'smart-stage3-budget-'));
-  const path = join(directory, 'poi.json');
-  try {
-    await assert.rejects(reserveStage3Attempt(path, 0)); assert.equal(existsSync(path), false);
-    assert.equal(await reserveStage3Attempt(path, 1), 1);
-    await assert.rejects(reserveStage3Attempt(path, 1), error => error.code === 'BUDGET_EXHAUSTED');
-    assert.equal(JSON.parse(await readFile(path, 'utf8')).attempts.length, 1);
-    await writeFile(path, 'broken');
-    await assert.rejects(reserveStage3Attempt(path, 2), error => error.code === 'BUDGET_UNAVAILABLE');
-    await writeFile(`${path}.lock`, '');
-    await assert.rejects(reserveStage3Attempt(path, 2), error => error.code === 'BUDGET_UNAVAILABLE');
-  } finally {
-    assert.ok(resolve(directory).startsWith(resolve(tmpdir()) + sep));
-    await rm(directory, { recursive: true });
+test('두 서비스 모두 누락·빈 값·공백·undefined 키를 차단', () => {
+  for (const service of ['poi', 'transit']) {
+    for (const apiKey of [undefined, null, '', ' ', 'undefined', 'UNDEFINED', 'synthetic key', 'synthetic\nkey', 123]) {
+      assert.throws(() => assertLiveAllowed({ enabled: true, apiKey }, service), error => error.code === 'MISSING_KEY');
+    }
+  }
+});
+
+test('과거 누적 한도 환경변수가 남아 있어도 활성화·키 검증에 영향을 주지 않음', () => {
+  for (const value of ['0', '1', '-1', 'broken']) {
+    const config = stage3Config({ TMAP_APP_KEY: 'synthetic', ENABLE_LIVE_POI: 'true', ENABLE_LIVE_TRANSIT: 'true', STAGE3_POI_MAX_CALLS: value, STAGE3_TRANSIT_MAX_CALLS: value });
+    for (const [service, settings] of Object.entries(config)) assert.doesNotThrow(() => assertLiveAllowed(settings, service));
   }
 });

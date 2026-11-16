@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, mkdir, writeFile, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { request } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import { createAppServer } from '../src/server.mjs';
-import { stage3Config } from '../src/utils/stage3-budget.mjs';
+import { stage3Config } from '../src/utils/stage3-config.mjs';
 import { syntheticPois, syntheticRoutes, syntheticTripInput, enabledTestEnv } from './fixtures/stage3.mjs';
+import { syntheticMultipleRoutes, syntheticItinerary } from './fixtures/multiple-routes.mjs';
+import { isRecommendationResponse } from '../src/app/route-recommendations.mjs';
 
 // Real local HTTP server; all upstream requests are injected fake fetch calls.
 async function usingServer(overrides, callback) {
@@ -20,7 +23,14 @@ async function usingServer(overrides, callback) {
     assert.equal(url, 'https://apis.openapi.sk.com/transit/routes');
     return new Response(JSON.stringify(syntheticRoutes));
   };
-  const server = createAppServer({ config: stage3Config(enabledTestEnv), budgetDirectory: directory, cooldownMs: 0, ...overrides, fetchImpl });
+  const { isolatedReports = false, ...serverOptions } = overrides;
+  let createServer = createAppServer;
+  if (isolatedReports) {
+    // Give the real server module an isolated project root containing synthetic history.
+    await cp(new URL('../src/', import.meta.url), join(directory, 'src'), { recursive: true });
+    ({ createAppServer: createServer } = await import(pathToFileURL(join(directory, 'src/server.mjs'))));
+  }
+  const server = createServer({ config: stage3Config(enabledTestEnv), cooldownMs: 0, ...serverOptions, fetchImpl });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}`;
   const search = query => fetch(`${url}/api/places?q=${encodeURIComponent(query)}`);
@@ -49,10 +59,10 @@ test('기본 서버의 POI·대중교통 실제 호출은 비활성화, 외부 �
   assert.deepEqual(await readdir(directory), []);
 }));
 
-test('키 없음·예산 0에서는 네트워크와 예산 파일 생성 모두 없음', async () => {
+test('키 없음·잘못된 키에서는 네트워크 요청과 파일 생성 모두 없음', async () => {
   for (const [config, expected] of [
-    [stage3Config({ ENABLE_LIVE_POI: 'true', STAGE3_POI_MAX_CALLS: '1' }), 'MISSING_KEY'],
-    [stage3Config({ ENABLE_LIVE_POI: 'true', TMAP_APP_KEY: 'synthetic' }), 'BUDGET_EXHAUSTED'],
+    [stage3Config({ ENABLE_LIVE_POI: 'true' }), 'MISSING_KEY'],
+    [stage3Config({ ENABLE_LIVE_POI: 'true', TMAP_APP_KEY: 'synthetic key' }), 'MISSING_KEY'],
   ]) await usingServer({ config }, async ({ search, calls, directory }) => {
     assert.equal((await (await search('합성 장소')).json()).error.code, expected);
     assert.equal(calls.length, 0); assert.deepEqual(await readdir(directory), []);
@@ -77,12 +87,14 @@ test('합성 장소 선택→검증된 좌표→실제 모듈 경로 처리→72
   assert.equal(response.status, 200);
   const result = await response.json();
   assert.equal(result.targetArrivalDateTime, '2026-11-16T13:50:00+09:00');
-  assert.equal(result.totalDurationSeconds, 727);
-  assert.equal(result.route.totalWalkTime, 394);
-  assert.equal(result.route.transferCount, 1);
-  assert.equal(result.estimatedDepartureDateTime, '2026-11-16T13:37:53+09:00');
-  assert.equal(result.displayDepartureDateTime, '2026-11-16T13:37:00+09:00');
-  assert.equal(result.estimateBasis, 'CURRENT_ROUTE_DURATION');
+  assert.equal(result.recommendations.length, 1);
+  const [route] = result.recommendations;
+  assert.equal(route.totalDurationSeconds, 727);
+  assert.equal(route.totalWalkTime, 394);
+  assert.equal(route.transferCount, 1);
+  assert.equal(route.estimatedDepartureDateTime, '2026-11-16T13:37:53+09:00');
+  assert.equal(route.displayDepartureDateTime, '2026-11-16T13:37:00+09:00');
+  assert.equal(route.estimateBasis, 'CURRENT_ROUTE_DURATION');
   assert.equal(calls.length, 2);
   const poi = calls[0], transit = calls[1];
   assert.equal(poi.options.headers.appKey, enabledTestEnv.TMAP_POI_APP_KEY);
@@ -91,6 +103,41 @@ test('합성 장소 선택→검증된 좌표→실제 모듈 경로 처리→72
   assert.equal(JSON.stringify(result).includes('synthetic-transit-secret'), false);
   assert.equal(JSON.stringify(result).includes('synthetic-poi-secret'), false);
   assert.equal(Object.hasOwn(result, 'metaData'), false);
+}));
+
+test('단 한 번의 Transit 요청으로 5개 경로를 계산·정렬해 반환', () => usingServer({ fetchImpl: async url => new Response(JSON.stringify(url.includes('/tmap/pois') ? syntheticPois : syntheticMultipleRoutes)) }, async ({ selected, recommend, calls }) => {
+  const response = await recommend(await selected());
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(result.recommendations.map(route => route.providerIndex), [4, 3, 1, 2, 0]);
+  assert.equal(result.recommendations.length, 5);
+  assert.equal(isRecommendationResponse(result, result.targetArrivalDateTime), true);
+  assert.equal(calls.filter(call => call.url.endsWith('/transit/routes')).length, 1);
+  assert.equal(JSON.parse(calls.at(-1).options.body).count, 5);
+  assert.equal('searchDttm' in JSON.parse(calls.at(-1).options.body), false);
+  assert.equal(JSON.stringify(result).includes(enabledTestEnv.TMAP_APP_KEY), false);
+  assert.equal(JSON.stringify(result).includes(enabledTestEnv.TMAP_POI_APP_KEY), false);
+  assert.equal('route' in result, false);
+}));
+
+test('다중 응답의 일부 후보가 잘못돼도 나머지 경로는 정상 추천', () => usingServer({ fetchImpl: async url => {
+  if (url.includes('/tmap/pois')) return new Response(JSON.stringify(syntheticPois));
+  const data = structuredClone(syntheticMultipleRoutes);
+  delete data.metaData.plan.itineraries[1].totalTime;
+  data.metaData.plan.itineraries[2].legs[1].mode = 'FERRY';
+  return new Response(JSON.stringify(data));
+} }, async ({ selected, recommend, calls }) => {
+  const response = await recommend(await selected());
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).recommendations.map(route => route.providerIndex), [4, 3, 0]);
+  assert.equal(calls.length, 2);
+}));
+
+test('모든 후보의 추정 날짜가 계산 범위를 벗어나면 기존 계산 오류 유지', () => usingServer({ fetchImpl: async url => new Response(JSON.stringify(url.includes('/tmap/pois') ? syntheticPois : { metaData: { plan: { itineraries: [syntheticItinerary({ seconds: Number.MAX_SAFE_INTEGER })] } } })) }, async ({ selected, recommend, calls }) => {
+  const response = await recommend(await selected());
+  assert.equal(response.status, 502);
+  assert.equal((await response.json()).error.code, 'INVALID_DURATION');
+  assert.equal(calls.length, 2);
 }));
 
 test('장소명 수정·가짜 선택 토큰·직접 좌표 지정으로 경로를 조회할 수 없음', () => usingServer({}, async ({ selected, recommend, calls }) => {
@@ -161,8 +208,8 @@ test('지원 밖 첫 후보를 제외하고 이후의 첫 유효 경로 안내',
   return new Response(JSON.stringify(data));
 } }, async ({ selected, recommend }) => {
   const result = await (await recommend(await selected())).json();
-  assert.equal(result.route.providerIndex, 1);
-  assert.equal(result.totalDurationSeconds, 727);
+  assert.equal(result.recommendations[0].providerIndex, 1);
+  assert.equal(result.recommendations[0].totalDurationSeconds, 727);
 }));
 
 test('경로 무응답·인증·할당량·네트워크·시간초과·손상 응답의 한국어 오류', async () => {
@@ -205,33 +252,31 @@ test('여유시간 변경은 새 경로 요청·새 totalTime으로 재계산', 
     const body = await selected();
     const first = await (await recommend(body)).json();
     const second = await (await recommend({ ...body, bufferMinutes: 20 })).json();
-    assert.equal(first.displayDepartureDateTime, '2026-11-16T13:37:00+09:00');
-    assert.equal(second.displayDepartureDateTime, '2026-11-16T13:25:00+09:00');
+    assert.equal(first.recommendations[0].displayDepartureDateTime, '2026-11-16T13:37:00+09:00');
+    assert.equal(second.recommendations[0].displayDepartureDateTime, '2026-11-16T13:25:00+09:00');
     assert.equal(routes, 2);
   });
 });
 
-test('POI·대중교통 예산은 별도 누적, 소진 후 외부 요청 없음', () => usingServer({ config: stage3Config({ ...enabledTestEnv, STAGE3_POI_MAX_CALLS: '1', STAGE3_TRANSIT_MAX_CALLS: '1' }) }, async ({ selected, search, recommend, calls, directory }) => {
+test('자체 한도 설정 없이 여러 장소 검색·경로 조회를 허용하고 예산 파일을 생성하지 않음', () => usingServer({ isolatedReports: true }, async ({ selected, search, recommend, calls, directory }) => {
   const body = await selected();
-  assert.equal((await recommend(body)).status, 200);
-  assert.equal((await search('다른 합성')).status, 429);
-  assert.equal((await recommend({ ...body, bufferMinutes: 20 })).status, 429);
-  assert.equal(calls.length, 2);
-  for (const service of ['poi', 'transit']) {
-    const ledger = JSON.parse(await readFile(join(directory, `stage3-${service}-budget.json`), 'utf8'));
-    assert.equal(ledger.attempts.length, 1);
-    assert.deepEqual(Object.keys(ledger.attempts[0]).sort(), ['attempt', 'reservedAt']);
+  for (let index = 0; index < 4; index++) {
+    assert.equal((await search(`다른 합성 ${index}`)).status, 200);
+    assert.equal((await recommend({ ...body, desiredArrivalTime: `14:0${index}` })).status, 200);
   }
+  assert.equal(calls.length, 9);
+  assert.deepEqual(await readdir(directory), ['src']);
 }));
 
-test('실패·시간초과도 호출 예산에 포함하고 자동 재시도하지 않음', () => usingServer({ config: stage3Config({ ...enabledTestEnv, STAGE3_POI_MAX_CALLS: '1' }), fetchImpl: async () => { throw Object.assign(new Error(), { name: 'TimeoutError' }); } }, async ({ search, calls, directory }) => {
+test('실패·시간초과 요청을 자동 재시도하지 않고 새 명시 요청은 허용', () => usingServer({ fetchImpl: async () => { throw Object.assign(new Error(), { name: 'TimeoutError' }); } }, async ({ search, calls, directory }) => {
   assert.equal((await search('합성')).status, 504);
-  assert.equal((await search('다른 합성')).status, 429);
   assert.equal(calls.length, 1);
-  assert.equal(JSON.parse(await readFile(join(directory, 'stage3-poi-budget.json'), 'utf8')).attempts.length, 1);
+  assert.equal((await search('다른 합성')).status, 504);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(await readdir(directory), []);
 }));
 
-test('동일 검색의 짧은 반복 요청은 추가 예산 없이 차단', () => usingServer({ cooldownMs: 3000 }, async ({ search, calls }) => {
+test('동일 검색의 짧은 반복 요청은 추가 외부 호출 없이 차단', () => usingServer({ cooldownMs: 3000 }, async ({ search, calls }) => {
   assert.equal((await search('합성')).status, 200);
   const duplicate = await search('합성');
   assert.equal(duplicate.status, 429);
@@ -250,6 +295,72 @@ test('처리 중 동일 요청 중복은 외부 호출을 늘리지 않음', asy
     assert.equal(calls.length, 1);
     release(); assert.equal((await first).status, 200);
   });
+});
+
+test('Transit 동일 요청의 동시 실행·짧은 반복은 차단하고 대기 시간 경과 후 허용', async () => {
+  let release, started;
+  let time = new Date('2026-11-15T00:00:00Z');
+  const wait = new Promise(resolve => { release = resolve; });
+  const ready = new Promise(resolve => { started = resolve; });
+  await usingServer({ cooldownMs: 3000, now: () => time, fetchImpl: async url => {
+    if (url.includes('/tmap/pois')) return new Response(JSON.stringify(syntheticPois));
+    started(); await wait; return new Response(JSON.stringify(syntheticRoutes));
+  } }, async ({ selected, recommend, calls }) => {
+    const body = await selected();
+    const first = recommend(body); await ready;
+    const duplicate = await recommend(body);
+    assert.equal(duplicate.status, 409);
+    assert.equal((await duplicate.json()).error.code, 'REQUEST_IN_PROGRESS');
+    release(); assert.equal((await first).status, 200);
+    const repeated = await recommend(body);
+    assert.equal(repeated.status, 429);
+    assert.equal((await repeated.json()).error.code, 'REPEATED_REQUEST');
+    assert.equal(calls.length, 2);
+    time = new Date(time.getTime() + 3001);
+    assert.equal((await recommend(body)).status, 200);
+    assert.equal(calls.length, 3);
+  });
+});
+
+test('서비스별 활성화·키 검증은 누적 예산과 관계없이 독립적으로 유지', async () => {
+  const config = stage3Config(enabledTestEnv);
+  config.transit.enabled = false;
+  await usingServer({ config }, async ({ selected, search, recommend, calls }) => {
+    const body = await selected();
+    assert.equal((await (await recommend(body)).json()).error.code, 'LIVE_DISABLED');
+    config.transit.enabled = true; config.transit.apiKey = undefined;
+    assert.equal((await (await recommend(body)).json()).error.code, 'MISSING_KEY');
+    assert.equal(calls.length, 1);
+    config.transit.apiKey = enabledTestEnv.TMAP_APP_KEY;
+    assert.equal((await recommend(body)).status, 200);
+    config.poi.enabled = false;
+    assert.equal((await (await search('새 합성')).json()).error.code, 'LIVE_DISABLED');
+    assert.equal(calls.length, 2);
+  });
+});
+
+test('브라우저 요청 취소는 POI·Transit 외부 요청 신호에 전달되고 재시도 없음', { timeout: 5000 }, async () => {
+  for (const service of ['poi', 'transit']) {
+    let started, cancelled;
+    const ready = new Promise(resolve => { started = resolve; });
+    const aborted = new Promise(resolve => { cancelled = resolve; });
+    await usingServer({ fetchImpl: (url, options) => {
+      if (service === 'transit' && url.includes('/tmap/pois')) return Promise.resolve(new Response(JSON.stringify(syntheticPois)));
+      return new Promise((resolve, reject) => {
+        options.signal.addEventListener('abort', () => { cancelled(); reject(new DOMException('Synthetic cancellation', 'AbortError')); }, { once: true });
+        started();
+      });
+    } }, async ({ url, selected, calls }) => {
+      const body = service === 'transit' ? await selected() : null;
+      const controller = new AbortController();
+      const response = fetch(url + (service === 'poi' ? '/api/places?q=synthetic' : '/api/recommendation'), {
+        ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}), signal: controller.signal,
+      });
+      const rejected = assert.rejects(response, error => error.name === 'AbortError');
+      await ready; controller.abort(); await rejected; await aborted;
+      assert.equal(calls.length, service === 'poi' ? 1 : 2);
+    });
+  }
 });
 
 test('본문 크기·JSON 형식·메서드·CORS 출처·Host를 검사', () => usingServer({}, async ({ url, recommend, calls }) => {
@@ -282,21 +393,27 @@ test('같은 출처 API만 CSP로 허용, 비공개 파일·설정은 HTTP 미�
   const csp = response.headers.get('content-security-policy');
   assert.match(csp, /connect-src 'self';/);
   assert.equal(csp.includes('openapi.sk.com'), false);
-  for (const path of ['/.env', '/AGENTS.md', '/docs/api-verification.md', '/reports/stage3-poi-budget.json', '/src/api/stage3-service.mjs', '/src/utils/stage3-budget.mjs']) assert.equal((await fetch(url + path)).status, 404);
+  for (const path of ['/.env', '/AGENTS.md', '/docs/api-verification.md', '/reports/stage3-poi-budget.json', '/reports/stage3-transit-budget.json', '/src/api/stage3-service.mjs', '/src/utils/stage3-config.mjs']) assert.equal((await fetch(url + path)).status, 404);
   const page = await response.text();
   assert.equal(page.includes(enabledTestEnv.TMAP_APP_KEY), false);
   assert.equal(page.includes(enabledTestEnv.TMAP_POI_APP_KEY), false);
 }));
 
-test('서버를 다시 만들어도 같은 누적 예산 파일의 사용 횟수를 보존', () => usingServer({ config: stage3Config({ ...enabledTestEnv, STAGE3_POI_MAX_CALLS: '1' }) }, async ({ search, directory }) => {
-  assert.equal((await search('첫 합성')).status, 200);
-  const restarted = createAppServer({ config: stage3Config({ ...enabledTestEnv, STAGE3_POI_MAX_CALLS: '1' }), budgetDirectory: directory, fetchImpl: () => assert.fail('재시작으로 예산을 초기화하면 안 됩니다.') });
-  restarted.listen(0, '127.0.0.1'); await once(restarted, 'listening');
-  try {
-    const response = await fetch(`http://127.0.0.1:${restarted.address().port}/api/places?q=second`);
-    assert.equal(response.status, 429);
-    assert.equal((await response.json()).error.code, 'BUDGET_EXHAUSTED');
-  } finally { restarted.closeAllConnections(); await new Promise(resolve => restarted.close(resolve)); }
+test('과거 소진·손상·잠금 기록을 읽거나 변경하지 않고 검색·경로 조회 허용', () => usingServer({ isolatedReports: true }, async ({ selected, search, recommend, directory }) => {
+  const reports = join(directory, 'reports');
+  await mkdir(reports);
+  const histories = {
+    'stage3-poi-budget.json': JSON.stringify({ attempts: Array.from({ length: 1000 }, (_, index) => ({ attempt: index + 1, reservedAt: '2020-01-01T00:00:00.000Z' })) }),
+    'stage3-transit-budget.json': 'synthetic malformed history',
+    'stage3-poi-budget.json.lock': 'synthetic stale lock',
+    'stage3-transit-budget.json.lock': 'synthetic stale lock',
+  };
+  for (const [name, content] of Object.entries(histories)) await writeFile(join(reports, name), content);
+  const body = await selected();
+  assert.equal((await recommend(body)).status, 200);
+  assert.equal((await search('다른 합성')).status, 200);
+  for (const [name, content] of Object.entries(histories)) assert.equal(await readFile(join(reports, name), 'utf8'), content);
+  assert.deepEqual((await readdir(reports)).sort(), Object.keys(histories).sort());
 }));
 
 test('제공자가 성공 데이터에 키를 반사해도 장소 결과에서 제거', () => usingServer({ fetchImpl: async () => {

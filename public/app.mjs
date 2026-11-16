@@ -1,5 +1,6 @@
 import { calculateScheduleTarget, calculateTargetArrival, formatSeoulDateTime } from '/src/app/arrival-plan.mjs';
 import { createJourneyState, changeJourneyInput, choosePlace, createRequestGate, validSearchQuery, coordinatePair } from '/src/app/place-selection.mjs';
+import { isRecommendationResponse, selectRecommendation } from '/src/app/route-recommendations.mjs';
 
 const form = document.querySelector('#arrival-form');
 let state = createJourneyState();
@@ -30,7 +31,7 @@ function renderErrors() {
 
 function renderResult() {
   const result = state.scheduleResult;
-  renderRecommendation(state.result?.route ? state.result : null);
+  renderRecommendation(state.result?.recommendations ? state.result : null);
   byId('calculated-result').hidden = !result;
   byId('empty-result').hidden = Boolean(result);
   if (!result) {
@@ -93,16 +94,54 @@ function renderRecommendation(result) {
   for (const id of ['departure-date', 'departure-time', 'total-duration', 'walk-duration', 'transfer-count']) byId(id).textContent = '';
   byId('departure-time').removeAttribute('datetime');
   byId('route-legs').replaceChildren();
+  byId('route-cards').replaceChildren();
   byId('estimate-limitations').replaceChildren();
+  byId('route-detail-title').textContent = '경로 상세';
   if (!result) return;
-  const departure = formatSeoulDateTime(result.displayDepartureDateTime);
+  for (const [index, route] of result.recommendations.entries()) {
+    const item = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'route-card';
+    button.dataset.providerIndex = route.providerIndex;
+    button.setAttribute('aria-controls', 'route-detail');
+    const heading = document.createElement('span'); heading.className = 'route-card-heading';
+    const rank = document.createElement('strong'); rank.textContent = `${index + 1}순위`; heading.append(rank);
+    if (index === 0) {
+      const badge = document.createElement('span'); badge.className = 'route-badge'; badge.textContent = '가장 늦게 출발'; heading.append(badge);
+    }
+    const lines = document.createElement('span'); lines.className = 'route-card-lines';
+    lines.textContent = route.legs.filter(leg => leg.mode !== 'WALK').map(leg => `${leg.mode === 'BUS' ? '버스' : '지하철'} ${leg.route}`).join(' → ');
+    const departure = formatSeoulDateTime(route.displayDepartureDateTime);
+    const time = document.createElement('time'); time.dateTime = route.displayDepartureDateTime;
+    time.textContent = `추정 출발 ${departure.date} ${departure.time}`;
+    const summary = document.createElement('span'); summary.className = 'route-card-summary';
+    summary.textContent = `예상 ${duration(route.totalDurationSeconds)} · 도보 ${duration(route.totalWalkTime)} · 환승 ${route.transferCount}회`;
+    button.append(heading, lines, time, summary);
+    button.addEventListener('click', () => {
+      if (state.result !== result) return;
+      state = selectRecommendation(state, route.providerIndex);
+      renderSelectedRecommendation(result); // Switch existing data without a network request.
+    });
+    item.append(button); byId('route-cards').append(item);
+  }
+  renderSelectedRecommendation(result);
+}
+
+function renderSelectedRecommendation(result) {
+  const index = result.recommendations.findIndex(route => route.providerIndex === state.selectedProviderIndex);
+  const route = result.recommendations[index];
+  if (!route) return;
+  for (const button of byId('route-cards').querySelectorAll('button')) button.setAttribute('aria-pressed', String(Number(button.dataset.providerIndex) === route.providerIndex));
+  byId('route-detail-title').textContent = `${index + 1}순위 경로 상세`;
+  byId('route-legs').replaceChildren(); byId('estimate-limitations').replaceChildren();
+  const departure = formatSeoulDateTime(route.displayDepartureDateTime);
   byId('departure-date').textContent = departure.date;
   byId('departure-time').textContent = departure.time;
-  byId('departure-time').dateTime = result.displayDepartureDateTime;
-  byId('total-duration').textContent = duration(result.totalDurationSeconds);
-  byId('walk-duration').textContent = duration(result.route.totalWalkTime);
-  byId('transfer-count').textContent = `${result.route.transferCount}회`;
-  for (const leg of result.route.legs) {
+  byId('departure-time').dateTime = route.displayDepartureDateTime;
+  byId('total-duration').textContent = duration(route.totalDurationSeconds);
+  byId('walk-duration').textContent = duration(route.totalWalkTime);
+  byId('transfer-count').textContent = `${route.transferCount}회`;
+  for (const leg of route.legs) {
     const item = document.createElement('li');
     const heading = document.createElement('strong');
     heading.textContent = `${{ WALK: '도보', BUS: '버스', SUBWAY: '지하철' }[leg.mode]}${leg.route ? ` · ${leg.route}` : ''} · ${duration(leg.sectionTime)}`;
@@ -111,7 +150,7 @@ function renderRecommendation(result) {
     item.append(heading, stops);
     byId('route-legs').append(item);
   }
-  for (const message of result.limitations) { const item = document.createElement('li'); item.textContent = message; byId('estimate-limitations').append(item); }
+  for (const message of route.limitations) { const item = document.createElement('li'); item.textContent = message; byId('estimate-limitations').append(item); }
 }
 
 function renderSearch(slot) {
@@ -196,7 +235,7 @@ recommendButton.addEventListener('click', async () => {
   const calculation = calculateTargetArrival(values, { allowSameText: Boolean(state.selectedPlaces.origin && state.selectedPlaces.destination && state.selectedPlaces.origin.id !== state.selectedPlaces.destination.id) });
   const errors = { ...calculation.errors };
   for (const slot of slots) if (!state.selectedPlaces[slot]) errors[`${slot}Text`] = '검색 결과에서 장소를 선택해 주세요.';
-  state = { ...state, input: values, scheduleResult: calculateScheduleTarget(values).result, result: calculation.result, errors };
+  state = { ...state, input: values, scheduleResult: calculateScheduleTarget(values).result, result: calculation.result, selectedProviderIndex: null, errors };
   byId('recommendation-status').textContent = '';
   renderErrors(); renderResult();
   if (Object.keys(errors).length) { form.querySelector('[aria-invalid="true"]')?.focus(); return; }
@@ -209,14 +248,14 @@ recommendButton.addEventListener('click', async () => {
       body: JSON.stringify({ ...values, originSelectionToken: state.selectedPlaces.origin.selectionToken, destinationSelectionToken: state.selectedPlaces.destination.selectionToken }),
     }));
     if (!recommendationGate.isCurrent(ticket) || state.revision !== revision) return;
-    if (!data?.route?.legs?.length || !Number.isSafeInteger(data.totalDurationSeconds) || data.totalDurationSeconds <= 0 || !Number.isSafeInteger(data.route.totalWalkTime) || !Number.isSafeInteger(data.route.transferCount) || !Number.isFinite(Date.parse(data.displayDepartureDateTime)) || data.targetArrivalDateTime !== calculation.result.targetArrivalDateTime || !Array.isArray(data.limitations) || data.limitations.some(message => typeof message !== 'string') || data.route.legs.some(leg => !['WALK', 'BUS', 'SUBWAY'].includes(leg.mode) || !Number.isSafeInteger(leg.sectionTime) || leg.sectionTime < 0 || typeof leg.start !== 'string' || typeof leg.end !== 'string')) throw { message: '경로 응답을 확인할 수 없어요.' };
-    state = { ...state, result: data };
-    byId('recommendation-status').textContent = '조회된 소요시간으로 출발시각을 추정했어요.';
+    if (!isRecommendationResponse(data, calculation.result.targetArrivalDateTime)) throw { message: '경로 응답을 확인할 수 없어요.' };
+    state = { ...state, result: data, selectedProviderIndex: data.recommendations[0].providerIndex };
+    byId('recommendation-status').textContent = `${data.recommendations.length}개 경로를 추정 출발시각이 늦은 순서로 정렬했어요.`;
     renderResult();
     clearTimeout(recommendationExpiryTimer);
     recommendationExpiryTimer = setTimeout(() => {
       recommendationGate.invalidate();
-      state = { ...state, result: null, invalidated: true };
+      state = { ...state, result: null, selectedProviderIndex: null, invalidated: true };
       byId('recommendation-status').textContent = '조회 결과가 만료되었어요. 다시 조회해 주세요.';
       renderResult();
     }, 10 * 60_000);

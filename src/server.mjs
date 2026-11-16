@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { createStage3Service } from './api/stage3-service.mjs';
 import { ServiceError } from './api/service-error.mjs';
 import { readJsonBody, checkApiOrigin } from './api/http-handlers.mjs';
-import { stage3Config } from './utils/stage3-budget.mjs';
+import { stage3Config } from './utils/stage3-config.mjs';
 
 // Serve only explicit public assets and browser-safe modules.
 // The repository root, API modules, .env and reports are never a static directory.
@@ -19,6 +19,8 @@ const assets = new Map([
   ['/src/app/arrival-plan.mjs', ['./app/arrival-plan.mjs', 'text/javascript']],
   ['/src/utils/time.mjs', ['./utils/time.mjs', 'text/javascript']],
   ['/src/app/place-selection.mjs', ['./app/place-selection.mjs', 'text/javascript']],
+  ['/src/app/route-recommendations.mjs', ['./app/route-recommendations.mjs', 'text/javascript']],
+  ['/src/app/departure-estimate.mjs', ['./app/departure-estimate.mjs', 'text/javascript']],
 ]);
 
 export function createAppServer(options = {}) {
@@ -34,7 +36,7 @@ export function createAppServer(options = {}) {
     let url, pathname;
     try { url = new URL(request.url, 'http://localhost'); pathname = decodeURIComponent(url.pathname); }
     catch { sendText(400, '잘못된 요청 주소입니다.'); return; }
-    if (pathname === '/api/places' || pathname === '/api/recommendation') {
+    if (['/api/places', '/api/recommendation'].includes(pathname)) {
       const controller = new AbortController();
       response.once('close', () => { if (!response.writableEnded) controller.abort(); });
       const sendJson = (status, data) => {
@@ -88,7 +90,7 @@ export function startLocalServer(port = 3000) {
   });
   server.listen(port, '127.0.0.1', () => {
     console.log(`Smart Departure: http://127.0.0.1:${server.address().port}`);
-    console.log('종료하려면 Ctrl+C를 누르세요. 실제 API는 명시적 활성화와 예산이 모두 있어야 호출됩니다.');
+    console.log('종료하려면 Ctrl+C를 누르세요. 실제 API는 서비스별 활성화와 유효한 키가 있어야 호출됩니다.');
   });
   return server;
 }

@@ -110,12 +110,16 @@
           </div>
           <div class="departure-placeholder" id="departure-placeholder"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 17V8a3 3 0 0 1 3-3h10m-4-3 4 3-4 3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="5" cy="19" r="2" stroke="currentColor" stroke-width="1.5"/></svg><div><h3>추정 출발시각</h3><p>장소를 선택하고 경로를 조회하면 표시됩니다.</p></div></div>
           <section class="departure-result" id="recommendation-result" aria-label="조회된 경로와 추정 출발시각" aria-live="polite" hidden>
-            <h3>추정 출발시각</h3><p class="estimate-basis">현재 조회 소요시간 기준 추정</p>
+            <h3>추천 경로</h3><p class="estimate-basis">현재 조회 소요시간 기준 추정</p>
+            <p class="field-hint">추정 출발시각이 늦은 순서입니다. 카드를 선택하면 상세 구간을 확인할 수 있어요.</p>
+            <ol class="route-cards" id="route-cards" aria-label="추천 경로 순위"></ol>
+            <div id="route-detail" role="region" aria-labelledby="route-detail-title" aria-live="polite" aria-atomic="true">
+            <h3 id="route-detail-title">경로 상세</h3>
             <p id="departure-date" class="target-date"></p><time class="estimate-time" id="departure-time"></time>
             <p class="field-hint">초 단위 계산 후 이전 분으로 내림한 표시용 추정값입니다.</p>
             <dl class="result-details route-summary"><div><dt>전체 예상 이동시간</dt><dd id="total-duration"></dd></div><div><dt>도보시간</dt><dd id="walk-duration"></dd></div><div><dt>환승 횟수</dt><dd id="transfer-count"></dd></div></dl>
-            <h3 class="route-title">조회된 이동 경로</h3><p class="field-hint">제공된 순서에서 첫 번째 유효한 버스·지하철 경로입니다.</p>
-            <ol class="route-legs" id="route-legs"></ol><ul class="estimate-limitations" id="estimate-limitations"></ul>
+            <h3 class="route-title">조회된 이동 경로</h3>
+            <ol class="route-legs" id="route-legs"></ol></div><ul class="estimate-limitations" id="estimate-limitations"></ul>
           </section>
         </section>
         <section class="connection-note" aria-labelledby="connection-title"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.6"/><path d="M12 11v5m0-9v.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><div><h2 id="connection-title">실제 미래 운행편의 시각은 확인되지 않아요</h2><p>출발시각은 조회된 소요시간 기준의 추정입니다. 미래 배차, 환승 대기, 교통 지연 등에 따라 실제 이동시간은 달라질 수 있어요.</p></div></section>

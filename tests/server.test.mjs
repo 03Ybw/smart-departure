@@ -15,7 +15,7 @@ async function withServer(callback) {
 }
 
 test('로컬 서버에서 HTML, CSS, 브라우저 JS와 재사용 시간 모듈 정상 제공', () => withServer(async url => {
-  for (const [path, type] of [['/', 'text/html'], ['/styles.css', 'text/css'], ['/app.mjs', 'text/javascript'], ['/src/app/arrival-plan.mjs', 'text/javascript'], ['/src/utils/time.mjs', 'text/javascript'], ['/favicon.svg', 'image/svg+xml']]) {
+  for (const [path, type] of [['/', 'text/html'], ['/styles.css', 'text/css'], ['/app.mjs', 'text/javascript'], ['/src/app/arrival-plan.mjs', 'text/javascript'], ['/src/utils/time.mjs', 'text/javascript'], ['/src/app/route-recommendations.mjs', 'text/javascript'], ['/src/app/departure-estimate.mjs', 'text/javascript'], ['/favicon.svg', 'image/svg+xml']]) {
     const response = await fetch(url + path);
     assert.equal(response.status, 200);
     assert.ok(response.headers.get('content-type').startsWith(type));

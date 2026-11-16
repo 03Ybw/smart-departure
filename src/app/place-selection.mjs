@@ -14,7 +14,7 @@ export function coordinatePair(longitude, latitude) {
 }
 
 export function createJourneyState() {
-  return { ...createPlannerState(), scheduleResult: null, selectedPlaces: { origin: null, destination: null }, revision: 0 };
+  return { ...createPlannerState(), scheduleResult: null, selectedProviderIndex: null, selectedPlaces: { origin: null, destination: null }, revision: 0 };
 }
 
 export function changeJourneyInput(state, patch) {
@@ -26,7 +26,7 @@ export function changeJourneyInput(state, patch) {
   if (scheduleFields.some(name => name in patch)) for (const name of scheduleFields) delete next.errors[name];
   return {
     ...next, scheduleResult: calculateScheduleTarget(next.input).result,
-    selectedPlaces, revision: state.revision + 1,
+    selectedProviderIndex: null, selectedPlaces, revision: state.revision + 1,
   };
 }
 
