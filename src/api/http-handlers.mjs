@@ -1,4 +1,5 @@
 import { ServiceError } from './service-error.mjs';
+import { allowedRequestOrigin } from '../utils/public-access.mjs';
 
 export async function readJsonBody(request, maxBytes = 8192) {
   if (!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] ?? '')) throw new ServiceError('CONTENT_TYPE', 415, 'JSON 형식으로 요청해 주세요.');
@@ -30,9 +31,7 @@ export async function readJsonBody(request, maxBytes = 8192) {
   });
 }
 
-export function checkApiOrigin(request) {
-  const host = request.headers.host ?? '';
-  if (!/^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/.test(host)) throw new ServiceError('FORBIDDEN_ORIGIN', 403, '허용되지 않은 요청 출처예요.');
-  if (request.headers.origin && request.headers.origin !== `http://${host}`) throw new ServiceError('FORBIDDEN_ORIGIN', 403, '허용되지 않은 요청 출처예요.');
+export function checkApiOrigin(request, access) {
+  if (!allowedRequestOrigin(request, access)) throw new ServiceError('FORBIDDEN_ORIGIN', 403, '허용되지 않은 요청 출처예요.');
   if (request.headers['sec-fetch-site'] === 'cross-site') throw new ServiceError('FORBIDDEN_ORIGIN', 403, '허용되지 않은 요청 출처예요.');
 }

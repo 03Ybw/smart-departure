@@ -7,6 +7,8 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "dev": "node src/server.mjs",
+    "start:public": "node src/server.mjs --public",
+    "share": "node scripts/share-localhost.mjs",
     "test": "node --test",
     "verify:transit": "node scripts/verify-tmap-transit.mjs"
   }

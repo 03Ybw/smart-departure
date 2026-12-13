@@ -7,6 +7,7 @@ import { createStage3Service } from './api/stage3-service.mjs';
 import { ServiceError } from './api/service-error.mjs';
 import { readJsonBody, checkApiOrigin } from './api/http-handlers.mjs';
 import { stage3Config } from './utils/stage3-config.mjs';
+import { publicAccessConfig, authorizePublicRequest } from './utils/public-access.mjs';
 
 // Serve only explicit public assets and browser-safe modules.
 // The repository root, API modules, .env and reports are never a static directory.
@@ -24,10 +25,13 @@ const assets = new Map([
 ]);
 
 export function createAppServer(options = {}) {
+  const access = options.access ?? publicAccessConfig();
   const service = createStage3Service(options);
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    if (!authorizePublicRequest(request, response, access)) return;
     response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     const sendText = (status, message) => {
       response.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -45,7 +49,7 @@ export function createAppServer(options = {}) {
         response.end(JSON.stringify(data));
       };
       try {
-        checkApiOrigin(request);
+        checkApiOrigin(request, access);
         const method = pathname === '/api/places' ? 'GET' : 'POST';
         if (request.method !== method) { response.setHeader('Allow', method); throw new ServiceError('METHOD_NOT_ALLOWED', 405, '허용되지 않은 요청 방식이에요.'); }
         let result;
@@ -79,17 +83,19 @@ export function createAppServer(options = {}) {
   return server;
 }
 
-export function startLocalServer(port = 3000) {
+export function startLocalServer(port = 3000, publicMode = false) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('PORT는 0~65535의 정수여야 합니다.');
   const envPath = new URL('../.env', import.meta.url);
   if (existsSync(envPath)) process.loadEnvFile(fileURLToPath(envPath));
-  const server = createAppServer({ config: stage3Config(process.env) });
+  const access = publicAccessConfig(process.env, publicMode);
+  const server = createAppServer({ config: stage3Config(process.env), access });
   server.once('error', error => {
     console.error(error.code === 'EADDRINUSE' ? '포트가 사용 중입니다. PORT를 변경해 다시 실행해 주세요.' : '로컬 서버를 시작할 수 없습니다.');
     process.exitCode = 1;
   });
   server.listen(port, '127.0.0.1', () => {
     console.log(`Smart Departure: http://127.0.0.1:${server.address().port}`);
+    if (access.enabled) console.log(`공개 접속 준비: ${access.origin} (HTTPS 터널은 별도로 실행하세요.)`);
     console.log('종료하려면 Ctrl+C를 누르세요. 실제 API는 서비스별 활성화와 유효한 키가 있어야 호출됩니다.');
   });
   return server;
@@ -100,5 +106,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (!/^\d{1,5}$/.test(portText) || Number(portText) > 65535) {
     console.error('PORT는 0~65535의 정수여야 합니다.');
     process.exitCode = 1;
-  } else startLocalServer(Number(portText));
+  } else {
+    try { startLocalServer(Number(portText), process.argv.includes('--public')); }
+    catch { console.error('서버 시작 실패: 공개 모드에서는 정확한 HTTPS PUBLIC_ORIGIN이 필요합니다.'); process.exitCode = 1; }
+  }
 }
